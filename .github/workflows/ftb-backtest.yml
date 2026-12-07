@@ -198,3 +198,10 @@ jobs:
           name: FTB-backtest-${{ inputs.mode }}
           path: ftb_results/
           if-no-files-found: warn
+          
+      - name: Upload backtest results
+        uses: actions/upload-artifact@v7
+        with:
+          name: FTB-backtest-results
+          path: "**/*.csv"
+          if-no-files-found: error
