@@ -1,0 +1,36 @@
+name: NSE RSI Backtest
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/backtest.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install "pandas<3" numpy yfinance requests
+
+      - name: Run RSI backtest
+        run: |
+          python -u -c "from rsi_backtest import download_and_run; download_and_run()"
+          cat summary.csv >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save final results
+        uses: actions/upload-artifact@v4
+        with:
+          name: NSE-RSI-Results
+          path: "*.csv"
