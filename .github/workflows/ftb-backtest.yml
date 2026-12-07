@@ -1,0 +1,200 @@
+name: NSE Fundamental Trend Breakout Backtest
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'technical = price-only baseline; full = requires fundamentals.csv'
+        type: choice
+        default: technical
+        options:
+          - technical
+          - full
+permissions:
+  contents: read
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install libraries
+        run: python -m pip install 'yfinance>=0.2.65,<2' 'pandas>=2.2,<3' 'numpy>=1.26,<3' requests
+      - name: Run backtest
+        env:
+          FTB_MODE: ${{ inputs.mode }}
+        run: |
+          cat > /tmp/ftb_backtest.py <<'PYTHON_FTB'
+          import io, os, time
+          from pathlib import Path
+          import numpy as np
+          import pandas as pd
+          import requests
+          import yfinance as yf
+
+          START, END = '2016-01-01', '2025-12-31'
+          WARMUP, DOWNLOAD_END = '2014-01-01', '2026-01-01'
+          CAPITAL, ALLOCATION, RISK, STOP, COST, MAX_POS, MAX_HOLD = 2_000_000, 100_000, 5_000, .08, .002, 20, 126
+          MODE = os.environ.get('FTB_MODE', 'technical')
+          OUT = Path('ftb_results')
+          OUT.mkdir(exist_ok=True)
+          FUND = ['symbol','date','in_nifty500','is_financial','market_cap_cr','profit_yoy_pct','sales_yoy_pct','roce_pct','peg','pe','industry_pe']
+
+          def normalize(s):
+              return str(s).strip().upper().removesuffix('.NS')
+
+          def universe():
+              if MODE == 'full':
+                  if not Path('fundamentals.csv').exists():
+                      raise ValueError('Full FTB requires fundamentals.csv at repository root. See template and instructions.')
+                  f = pd.read_csv('fundamentals.csv')
+                  if not set(FUND).issubset(f.columns):
+                      raise ValueError(f'Missing columns: {set(FUND)-set(f.columns)}')
+                  f['symbol'] = f.symbol.map(normalize)
+                  f['date'] = pd.to_datetime(f.date, errors='raise').dt.normalize()
+                  if f.duplicated(['symbol','date']).any():
+                      raise ValueError('Duplicate symbol/date in fundamentals.csv')
+                  for c in FUND[2:]: f[c] = pd.to_numeric(f[c], errors='coerce')
+                  f = f[f.date.between(START,END)]
+                  if f.empty: raise ValueError('No fundamental records in test period')
+                  return sorted(f.symbol.unique()), f
+              if MODE != 'technical': raise ValueError('Unknown test mode')
+              if Path('symbols.csv').exists():
+                  d = pd.read_csv('symbols.csv')
+              else:
+                  for url in ['https://www.niftyindices.com/IndexConstituent/ind_nifty500list.csv','https://archives.nseindia.com/content/indices/ind_nifty500list.csv']:
+                      try:
+                          r = requests.get(url, headers={'User-Agent':'Mozilla/5.0'}, timeout=25); r.raise_for_status()
+                          d = pd.read_csv(io.StringIO(r.text))
+                          if 'Symbol' in d.columns and len(d) >= 450: break
+                      except Exception as e: print(url, e)
+                  else: raise ValueError('Nifty 500 list unavailable. Upload symbols.csv with a Symbol column.')
+              d.columns = d.columns.str.strip().str.lower()
+              if 'industry' in d: d = d[~d.industry.str.contains('financial services|bank|insurance',case=False,na=False)]
+              return sorted(set(d.symbol.dropna().map(normalize))), None
+
+          def get_prices(tickers):
+              results = {}
+              for i in range(0,len(tickers),40):
+                  batch = tickers[i:i+40]
+                  print('Download',i+1,'to',i+len(batch),'of',len(tickers),flush=True)
+                  try:
+                      raw = yf.download(batch,start=WARMUP,end=DOWNLOAD_END,auto_adjust=False,group_by='ticker',threads=4,progress=False,timeout=25)
+                      for t in batch:
+                          try:
+                              x = raw[t].copy() if isinstance(raw.columns,pd.MultiIndex) else raw.copy()
+                              x = x[['Open','High','Low','Close','Adj Close','Volume']].dropna()
+                              x = x[(x.Close>0)&(x['Adj Close']>0)&(x.Open>0)&(x.Low>0)&(x.High>0)]
+                              if len(x)<2: continue
+                              x.index = pd.DatetimeIndex(x.index).tz_localize(None).normalize()
+                              x = x[~x.index.duplicated()].sort_index()
+                              x['turnover'] = x.Close*x.Volume
+                              factor = x['Adj Close']/x.Close
+                              for c in ['Open','High','Low','Close']: x[c] = x[c]*factor
+                              results[t] = x
+                          except (KeyError,ValueError): continue
+                  except Exception as e: print('Batch failed:',e)
+                  time.sleep(1)
+              return results
+
+          def signals(x, benchmark, f=None):
+              c=x.Close; ma50=c.rolling(50).mean(); ma200=c.rolling(200).mean()
+              rel=c.pct_change(63,fill_method=None)-benchmark.Close.pct_change(63,fill_method=None).reindex(x.index)
+              ok=(c>ma50)&(ma50>ma200)&(c>x.High.shift(1).rolling(55).max())&(x.Volume>=1.5*x.Volume.shift(1).rolling(20).mean())&(c>=.9*x.High.rolling(252).max())&(rel>0)&(x.turnover.rolling(20).median()>50_000_000)
+              if f is not None:
+                  g=f.set_index('date').reindex(x.index)
+                  eligible=(g.in_nifty500==1)&(g.is_financial==0)&(g.market_cap_cr>5000)&(g.profit_yoy_pct>20)&(g.sales_yoy_pct>15)&(g.roce_pct>18)&(g.peg>0)&(g.peg<=1.5)&(g.pe>0)&(g.industry_pe>0)&(g.pe<g.industry_pe)
+                  ok &= eligible
+              x=x.copy(); x['signal']=ok.fillna(False); x['rank']=rel; x['exit']=c<ma50
+              return x
+
+          def simulate(data, benchmark):
+              dates=benchmark.loc[START:END].index
+              if len(dates)<2: raise ValueError('Benchmark has insufficient dates')
+              b=benchmark.Close; bull=(b>b.rolling(50).mean())&(b>b.rolling(200).mean())
+              cash=CAPITAL; positions={}; trades=[]; equity=[]; pending=[]; misses=[]
+              for i,d in enumerate(dates):
+                  def row(s):
+                      return data[s].loc[d] if d in data[s].index else None
+                  def sell(s,p,price,reason):
+                      nonlocal cash
+                      proceeds=p['qty']*price*(1-COST); cash+=proceeds
+                      trades.append(dict(symbol=s,entry_date=p['entry_date'],exit_date=d,entry_price=p['entry_price'],exit_price=price,qty=p['qty'],pnl=proceeds-p['cost'],return_pct=100*(proceeds/p['cost']-1),holding_sessions=i-p['i'],reason=reason))
+                      del positions[s]
+                  # Execute previous close's exits, and protective gap stops, at today's open.
+                  for s,p in list(positions.items()):
+                      r=row(s)
+                      if r is None: continue
+                      if r.Open<=p['stop']: sell(s,p,r.Open,'stop_gap')
+                      elif p['exit_pending']: sell(s,p,r.Open,'trend_or_time_exit')
+                  # Execute prior close's entry signals at today's open.
+                  for s in pending:
+                      r=row(s)
+                      if r is None or s in positions or len(positions)>=MAX_POS:
+                          misses.append((d,s,'no_bar_or_capacity')); continue
+                      price=float(r.Open)
+                      # Includes round-trip costs in planned stop risk; gaps can still exceed it.
+                      unit_risk=price*(1+COST)-price*(1-STOP)*(1-COST)
+                      qty=int(min(ALLOCATION/(price*(1+COST)),RISK/unit_risk,cash/(price*(1+COST))))
+                      if qty<1: misses.append((d,s,'cash_or_size')); continue
+                      cost=qty*price*(1+COST); cash-=cost
+                      positions[s]=dict(entry_date=d,entry_price=price,qty=qty,cost=cost,stop=price*(1-STOP),i=i,last=price,exit_pending=False)
+                  # Stop at stop price if reached intraday (simplified execution).
+                  for s,p in list(positions.items()):
+                      r=row(s)
+                      if r is None: continue
+                      if r.Low<=p['stop']: sell(s,p,p['stop'],'stop_intraday'); continue
+                      p['last']=float(r.Close)
+                      p['exit_pending']=p['exit_pending'] or bool(r['exit']) or i-p['i']>=MAX_HOLD-1
+                  value=cash+sum(p['qty']*p['last'] for p in positions.values())
+                  equity.append((d,value,cash,len(positions)))
+                  pending=[]
+                  if bool(bull.get(d,False)):
+                      candidates=[]
+                      for s,x in data.items():
+                          if s not in positions and d in x.index and bool(x.at[d,'signal']): candidates.append((float(x.at[d,'rank']),s))
+                      pending=[s for _,s in sorted(candidates,key=lambda a:(-a[0],a[1]))]
+              e=pd.DataFrame(equity,columns=['date','equity','cash','positions']).set_index('date')
+              e['drawdown_pct']=100*(e.equity/e.equity.cummax().clip(lower=CAPITAL)-1)
+              e['benchmark_price_value']=CAPITAL*b.reindex(e.index)/b.reindex(e.index).iloc[0]
+              t=pd.DataFrame(trades,columns=['symbol','entry_date','exit_date','entry_price','exit_price','qty','pnl','return_pct','holding_sessions','reason'])
+              op=pd.DataFrame([dict(symbol=s,**p,unrealized_pnl=p['qty']*p['last']-p['cost']) for s,p in positions.items()],columns=['symbol','entry_date','entry_price','qty','cost','stop','i','last','exit_pending','unrealized_pnl'])
+              days=(e.index[-1]-e.index[0]).days/365.25
+              wins=t.pnl[t.pnl>0]; losses=t.pnl[t.pnl<0]
+              summary=dict(mode=MODE,initial_capital=CAPITAL,final_equity=e.equity.iloc[-1],total_return_pct=100*(e.equity.iloc[-1]/CAPITAL-1),cagr_pct=100*((e.equity.iloc[-1]/CAPITAL)**(1/days)-1),max_drawdown_pct=e.drawdown_pct.min(),closed_trades=len(t),win_rate_pct=100*len(wins)/len(t) if len(t) else np.nan,profit_factor=wins.sum()/(-losses.sum()) if len(losses) else np.nan,benchmark_price_return_pct=100*(e.benchmark_price_value.iloc[-1]/CAPITAL-1),open_positions=len(op),average_cash_pct=100*(e.cash/e.equity).mean(),missed_entries=len(misses))
+              return e,t,op,pd.DataFrame(misses,columns=['date','symbol','reason']),summary
+
+          def main():
+              names,f=universe(); prices=get_prices(['^CRSLDX']+[s+'.NS' for s in names]); benchmark=prices.pop('^CRSLDX',None)
+              if benchmark is None: raise RuntimeError('Nifty 500 benchmark unavailable; refusing to substitute another index.')
+              missing=[]; data={}; groups={} if f is None else dict(tuple(f.groupby('symbol')))
+              for s in names:
+                  x=prices.get(s+'.NS')
+                  if x is None or len(x.loc[START:END])<20: missing.append(s); continue
+                  data[s]=signals(x,benchmark,None if f is None else groups[s])
+              pd.DataFrame({'symbol':missing}).to_csv(OUT/'missing_symbols.csv',index=False)
+              if not data: raise RuntimeError('No usable price series')
+              e,t,op,misses,summary=simulate(data,benchmark)
+              summary.update(symbols_requested=len(names),symbols_tested=len(data),fundamental_records=0 if f is None else len(f),signals=sum(int(x.loc[START:END,'signal'].sum()) for x in data.values()),start=e.index[0],end=e.index[-1])
+              if f is not None:
+                  sessions=benchmark.loc[START:END].index
+                  summary['fundamental_dates_supplied']=f.date.nunique(); summary['benchmark_sessions']=len(sessions)
+                  coverage=f[f.date.isin(sessions)].groupby('date').symbol.nunique().reindex(sessions,fill_value=0)
+                  coverage.rename('fundamental_symbols_supplied').to_csv(OUT/'fundamental_coverage.csv',index_label='date')
+              e.to_csv(OUT/'equity.csv'); t.to_csv(OUT/'trades.csv',index=False); op.to_csv(OUT/'open_positions.csv',index=False); misses.to_csv(OUT/'missed_entries.csv',index=False)
+              pd.DataFrame([summary]).to_csv(OUT/'summary.csv',index=False)
+              print(pd.Series(summary).to_string())
+              (OUT/'limitations.txt').write_text('Technical mode omits every fundamental filter; current universe survivorship bias. Full mode depends on completeness and accuracy of user-supplied daily historical snapshots and membership. P/E below industry is a hard rule in full mode. Stop 8%, 126 sessions, 0.2% per-side costs. Adjusted OHLC and close*volume turnover proxy; no explicit dividend cash or tax, no market impact, gaps may exceed planned risk, suspended/delisted positions can retain stale marks. Benchmark is Nifty 500 price index, not TRI. Open positions marked to last available close. Results are research estimates, not guaranteed returns.')
+
+          if __name__=='__main__': main()
+          PYTHON_FTB
+          python /tmp/ftb_backtest.py
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: FTB-backtest-${{ inputs.mode }}
+          path: ftb_results/
+          if-no-files-found: warn
